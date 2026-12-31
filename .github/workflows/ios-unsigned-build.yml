@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "iOS 版本号（如 1.6.7）"
+        description: "iOS 版本号（留空 = 自动取上游最新 Release 版本；也可手填如 1.6.8）"
         required: false
-        default: "1.6.7"
+        default: ""
         type: string
   push:
     branches:
@@ -26,15 +26,16 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 90
     env:
-      IOS_VERSION: ${{ github.event.inputs.version || '1.6.7' }}
       IOS_BUNDLE_ID: com.nowen.note
       IOS_SCHEME: App
       IOS_WORKSPACE: frontend/ios/App/App.xcworkspace
       IOS_BUILD_NUMBER: "10600"
     steps:
-      - name: Checkout
+      - name: Checkout upstream source
         uses: actions/checkout@v4
         with:
+          repository: cropflre/nowen-note
+          ref: main
           persist-credentials: false
 
       - name: Setup Node.js
@@ -43,6 +44,33 @@ jobs:
           node-version: "24.22.1"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          V="${INPUT_VERSION:-}"
+          if [ -z "$V" ] || [ "$V" = "auto" ]; then
+            V="$(curl -fsSL -m 30 https://api.github.com/repos/cropflre/nowen-note/releases/latest | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d});process.stdin.on("end",()=>{try{process.stdout.write(String(JSON.parse(s).tag_name||"").replace(/^v/,""))}catch(e){process.stdout.write("")}})')"
+            echo "Resolved from upstream latest release: ${V:-<empty>}"
+          fi
+          if [[ ! "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            V="$(node -e 'const fs=require("fs");const m=fs.readFileSync("frontend/ios/App/App.xcodeproj/project.pbxproj","utf8").match(/MARKETING_VERSION = ([0-9.]+);/);process.stdout.write(m?m[1]:"")')"
+            echo "Resolved from pbxproj MARKETING_VERSION: ${V:-<empty>}"
+          fi
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          BN="$(node -e 'const fs=require("fs");const s=fs.readFileSync("frontend/ios/App/App.xcodeproj/project.pbxproj","utf8");const m=[...s.matchAll(/CURRENT_PROJECT_VERSION = (\d+);/g)].map((x)=>x[1]);process.stdout.write(m[0]||"")')"
+          [[ "$BN" =~ ^[0-9]+$ ]] || BN="10600"
+          SHA="$(git rev-parse --short HEAD)"
+          echo "IOS_VERSION=$V" >> "$GITHUB_ENV"
+          echo "IOS_BUILD_NUMBER=$BN" >> "$GITHUB_ENV"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BN" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$V build=$BN upstream=$SHA"
 
       - name: Environment info
         shell: bash
@@ -63,6 +91,7 @@ jobs:
             pod --version || true
             xcodebuild -version || true
             xcode-select -p || true
+            echo "version=$IOS_VERSION build=$IOS_BUILD_NUMBER"
           } 2>&1 | tee "$RUNNER_TEMP/logs/00-env.log"
 
       - name: Select Xcode 26
@@ -86,7 +115,7 @@ jobs:
         with:
           tag_name: ios-log-${{ github.run_number }}
           name: "iOS build log #${{ github.run_number }}"
-          body: "status=running sha=${{ github.sha }} version=${{ env.IOS_VERSION }}"
+          body: "status=running version=${{ steps.ver.outputs.version }} upstream=${{ steps.ver.outputs.upstream_sha }}"
           files: ${{ runner.temp }}/logs/00-env.log
 
       - name: Install frontend deps
@@ -167,8 +196,8 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: nowen-note-ios-unsigned-${{ env.IOS_VERSION }}-run${{ github.run_number }}
-          path: ${{ runner.temp }}/nowen-note-${{ env.IOS_VERSION }}-ios-unsigned.ipa
+          name: nowen-note-ios-unsigned-${{ steps.ver.outputs.version }}-run${{ github.run_number }}
+          path: ${{ runner.temp }}/nowen-note-${{ steps.ver.outputs.version }}-ios-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
 
@@ -193,20 +222,21 @@ jobs:
         with:
           tag_name: ios-log-${{ github.run_number }}
           name: "iOS build log #${{ github.run_number }} (${{ job.status }})"
-          body: "status=${{ job.status }} sha=${{ github.sha }} version=${{ env.IOS_VERSION }}"
+          body: "status=${{ job.status }} version=${{ steps.ver.outputs.version }} upstream=${{ steps.ver.outputs.upstream_sha }}"
           files: ${{ runner.temp }}/logs/*.log
 
       - name: Publish IPA to release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ios-unsigned-v${{ env.IOS_VERSION }}-b${{ github.run_number }}
-          name: "Nowen Note iOS 未签名 IPA v${{ env.IOS_VERSION }} (run ${{ github.run_number }})"
+          tag_name: ios-unsigned-v${{ steps.ver.outputs.version }}-b${{ github.run_number }}
+          name: "Nowen Note iOS 未签名 IPA v${{ steps.ver.outputs.version }} (run ${{ github.run_number }})"
           body: |
-            Nowen Note v${{ env.IOS_VERSION }} iOS 未签名 IPA（arm64，无签名，自行用证书重签后安装）
+            Nowen Note v${{ steps.ver.outputs.version }} iOS 未签名 IPA（arm64，无签名，自行用证书重签后安装）
 
             - 构建环境：GitHub Actions macOS 26 (Intel) + Xcode 26
+            - 源码：cropflre/nowen-note 上游 main（提交 ${{ steps.ver.outputs.upstream_sha }}）
             - Bundle ID: com.nowen.note
-            - Build Number: ${{ env.IOS_BUILD_NUMBER }}
+            - Build Number: ${{ steps.ver.outputs.build_number }}
             - 安装方式：用 Sideloadly / AltStore / 爱思助手 等工具使用自己的 Apple ID 证书重签名后安装
-          files: ${{ runner.temp }}/nowen-note-${{ env.IOS_VERSION }}-ios-unsigned.ipa
+          files: ${{ runner.temp }}/nowen-note-${{ steps.ver.outputs.version }}-ios-unsigned.ipa
