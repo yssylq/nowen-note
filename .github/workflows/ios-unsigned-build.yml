@@ -11,7 +11,7 @@ permissions:
   contents: write
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: macos-14
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -34,27 +34,3 @@ jobs:
         working-directory: frontend/ios/App
         run: pod install --repo-update
       - name: Archive unsigned
-        run: |
-          set -euo pipefail
-          xcodebuild -workspace frontend/ios/App/App.xcworkspace -scheme App -configuration Release -destination "generic/platform=iOS" -archivePath "$RUNNER_TEMP/App.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION="${{ github.event.inputs.version }}" CURRENT_PROJECT_VERSION="${{ github.run_number }}" archive
-      - name: Package unsigned IPA
-        run: |
-          set -euo pipefail
-          APP=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
-          rm -rf "$RUNNER_TEMP/Payload"
-          mkdir -p "$RUNNER_TEMP/Payload"
-          cp -R "$APP" "$RUNNER_TEMP/Payload/"
-          cd "$RUNNER_TEMP"
-          zip -qry "$RUNNER_TEMP/nowen-note-unsigned-${{ github.event.inputs.version }}.ipa" Payload
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: nowen-note-unsigned-ipa
-          path: ${{ runner.temp }}/nowen-note-unsigned-${{ github.event.inputs.version }}.ipa
-          retention-days: 14
-      - name: Publish as public release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: unsigned-v${{ github.event.inputs.version }}-build${{ github.run_number }}
-          name: Unsigned IPA v${{ github.event.inputs.version }}
-          files: ${{ runner.temp }}/nowen-note-unsigned-${{ github.event.inputs.version }}.ipa
