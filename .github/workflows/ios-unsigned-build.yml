@@ -55,6 +55,7 @@ jobs:
             sw_vers || true
             uname -m || true
             sysctl -n hw.ncpu || true
+            sysctl -n hw.memsize || true
             df -h / || true
             node -v || true
             npm -v || true
@@ -98,6 +99,8 @@ jobs:
       - name: Build frontend
         working-directory: frontend
         shell: bash
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
         run: |
           set -euo pipefail
           npm run build 2>&1 | tee "$RUNNER_TEMP/logs/02-frontend-build.log"
