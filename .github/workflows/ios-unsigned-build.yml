@@ -58,7 +58,7 @@ jobs:
             echo "Resolved from upstream latest release: ${V:-<empty>}"
           fi
           if [[ ! "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            V="$(node -e 'const fs=require("fs");const m=fs.readFileSync("frontend/ios/App/App.xcodeproj/project.pbxproj","utf8").match(/MARKETING_VERSION = ([0-9.]+);/);process.stdout.write(m?m[1]:"")')" 
+            V="$(node -e 'const fs=require("fs");const m=fs.readFileSync("frontend/ios/App/App.xcodeproj/project.pbxproj","utf8").match(/MARKETING_VERSION = ([0-9.]+);/);process.stdout.write(m?m[1]:"")')"
             echo "Resolved from pbxproj MARKETING_VERSION: ${V:-<empty>}"
           fi
           [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -71,6 +71,17 @@ jobs:
           echo "build_number=$BN" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "version=$V build=$BN upstream=$SHA"
+
+      - name: Checkout upstream tag matching version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${IOS_VERSION}"
+          git fetch --depth 1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git checkout --detach "refs/tags/${TAG}"
+          PKG="$(node -p 'require("./package.json").version')"
+          echo "checked out upstream tag ${TAG}; package.json version = ${PKG}"
+          test "$PKG" = "$IOS_VERSION"
 
       - name: Environment info
         shell: bash
@@ -254,7 +265,7 @@ jobs:
             Nowen Note v${{ steps.ver.outputs.version }} iOS 未签名 IPA（arm64，无签名，自行用证书重签后安装）
 
             - 构建环境：GitHub Actions macOS 26 (Intel) + Xcode 26
-            - 源码：cropflre/nowen-note 上游 main（提交 ${{ steps.ver.outputs.upstream_sha }}）
+            - 源码：cropflre/nowen-note 上游 tag v${{ steps.ver.outputs.version }}（main 当时提交 ${{ steps.ver.outputs.upstream_sha }}）
             - Bundle ID: com.nowen.note
             - Build Number: ${{ steps.ver.outputs.build_number }}
             - ATS 已放开明文 HTTP（NSAllowsArbitraryLoads=true），可登录 http:// 自建服务器（含公网域名）
