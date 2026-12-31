@@ -1,36 +1,206 @@
 name: iOS Unsigned Build
+
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号"
+        description: "iOS 版本号（如 1.6.7）"
         required: false
         default: "1.6.7"
         type: string
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/ios-unsigned-build.yml"
+
 permissions:
   contents: write
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   ios:
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 90
+    env:
+      IOS_VERSION: ${{ github.event.inputs.version || '1.6.7' }}
+      IOS_BUNDLE_ID: com.nowen.note
+      IOS_SCHEME: App
+      IOS_WORKSPACE: frontend/ios/App/App.xcworkspace
+      IOS_BUILD_NUMBER: "10600"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: "24.22.1"
           cache: "npm"
-      - name: Install root deps
-        run: npm ci
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Environment info
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          {
+            echo "=== environment ==="
+            date -u
+            sw_vers || true
+            uname -m || true
+            sysctl -n hw.ncpu || true
+            df -h / || true
+            node -v || true
+            npm -v || true
+            git --version || true
+            pod --version || true
+            xcodebuild -version || true
+            xcode-select -p || true
+          } 2>&1 | tee "$RUNNER_TEMP/logs/00-env.log"
+
+      - name: Select Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! xcodebuild -version 2>/dev/null | grep -q "Xcode 26"; then
+            CANDIDATE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            echo "Default Xcode is not 26; candidate: ${CANDIDATE:-none}"
+            if [ -n "$CANDIDATE" ]; then
+              sudo xcode-select -s "$CANDIDATE"
+            fi
+          fi
+          xcodebuild -version | tee "$RUNNER_TEMP/logs/00b-xcode.log"
+          xcodebuild -version | grep -q "Xcode 26"
+
+      - name: Canary - publish run log release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-log-${{ github.run_number }}
+          name: "iOS build log #${{ github.run_number }}"
+          body: "status=running sha=${{ github.sha }} version=${{ env.IOS_VERSION }}"
+          files: ${{ runner.temp }}/logs/00-env.log
+
       - name: Install frontend deps
         working-directory: frontend
-        run: npm ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/logs/01-npm-ci-frontend.log"
+
       - name: Build frontend
         working-directory: frontend
-        run: npm run build
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build 2>&1 | tee "$RUNNER_TEMP/logs/02-frontend-build.log"
+
       - name: Capacitor sync iOS
         working-directory: frontend
-        run: npx cap sync ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx cap sync ios 2>&1 | tee "$RUNNER_TEMP/logs/03-cap-sync-ios.log"
+
       - name: CocoaPods install
         working-directory: frontend/ios/App
-        run: pod install --repo-update
+        shell: bash
+        run: |
+          set -euo pipefail
+          pod install 2>&1 | tee "$RUNNER_TEMP/logs/04-pod-install.log"
+
       - name: Archive unsigned
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace "$IOS_WORKSPACE" \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$IOS_VERSION" \
+            CURRENT_PROJECT_VERSION="$IOS_BUILD_NUMBER" \
+            archive 2>&1 | tee "$RUNNER_TEMP/logs/05-archive.log"
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/logs/06-package.log"
+          ls -la "$RUNNER_TEMP/App.xcarchive/Products/Applications" 2>&1 | tee "$LOG"
+          APP=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP" ]; then echo "no .app found in archive"; exit 1; fi
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          IPA_NAME="nowen-note-${IOS_VERSION}-ios-unsigned.ipa"
+          cd "$RUNNER_TEMP"
+          rm -f "$IPA_NAME"
+          zip -qry "$IPA_NAME" Payload
+          echo "IPA_PATH=$RUNNER_TEMP/$IPA_NAME" >> "$GITHUB_ENV"
+          ls -lh "$IPA_NAME" | tee -a "$LOG"
+          unzip -l "$IPA_NAME" | head -n 15 | tee -a "$LOG"
+          PLIST=$(find "$RUNNER_TEMP/Payload" -maxdepth 3 -name Info.plist | head -n 1)
+          echo "Info.plist: $PLIST" | tee -a "$LOG"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST" | tee -a "$LOG"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" | tee -a "$LOG"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" | tee -a "$LOG"
+          codesign -dv "$APP" 2>&1 | tee -a "$LOG" || true
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nowen-note-ios-unsigned-${{ env.IOS_VERSION }}-run${{ github.run_number }}
+          path: ${{ runner.temp }}/nowen-note-${{ env.IOS_VERSION }}-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Collect failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          LOG="$RUNNER_TEMP/logs/99-failure-summary.log"
+          {
+            echo "== failure summary =="
+            for f in "$RUNNER_TEMP"/logs/*.log; do
+              echo "---- $f ----"
+              grep -n -E "error:|error |fatal|Fatal|FAILED|failed|Error|Exception|not found|No such|undefined symbol" "$f" | tail -n 40 || true
+            done
+          } > "$LOG" 2>&1 || true
+          tail -n 120 "$LOG" || true
+
+      - name: Publish all logs to release
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-log-${{ github.run_number }}
+          name: "iOS build log #${{ github.run_number }} (${{ job.status }})"
+          body: "status=${{ job.status }} sha=${{ github.sha }} version=${{ env.IOS_VERSION }}"
+          files: ${{ runner.temp }}/logs/*.log
+
+      - name: Publish IPA to release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-unsigned-v${{ env.IOS_VERSION }}-b${{ github.run_number }}
+          name: "Nowen Note iOS 未签名 IPA v${{ env.IOS_VERSION }} (run ${{ github.run_number }})"
+          body: |
+            Nowen Note v${{ env.IOS_VERSION }} iOS 未签名 IPA（arm64，需自行签名安装）
+
+            - 构建环境：GitHub Actions macos-26 runner + Xcode 26
+            - Bundle ID: com.nowen.note
+            - Build Number: ${{ env.IOS_BUILD_NUMBER }}
+            - 安装方式：用 Sideloadly / AltStore / 爱思助手 等工具使用自己的 Apple ID 重签名后安装
+          files: ${{ runner.temp }}/nowen-note-${{ env.IOS_VERSION }}-ios-unsigned.ipa
